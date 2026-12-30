@@ -1,71 +1,51 @@
 # AFC for the Gemtek W1700K
 
-[openwrt-fanboy's OpenW1700k](https://github.com/openwrt-fanboy/OpenW1700k/tree/ubi2)
-(the `ubi2` branch) with AFC added. It asks Axon's AFC server for 6 GHz
-standard-power limits, with the router's own certificate and GPS, and transmits
-within them.
+This is [openwrt-fanboy's OpenW1700k](https://github.com/openwrt-fanboy/OpenW1700k/tree/ubi2)
+(the `ubi2` branch) with AFC support, so the router can run 6 GHz at standard power
+within the limits Axon's AFC server gives it. It uses the certificate and GPS
+already in the router.
 
-This is a separate, unofficial build, not made by openwrt-fanboy or OpenWrt.
+The build is unofficial and isn't made by openwrt-fanboy or OpenWrt.
 
-## What it takes
+## Install
 
-1. **hostapd** needs `CONFIG_AFC`, which OpenWrt leaves off. That is enough to get a
-   grant and follow its channels
-   ([`0001`](patches/0001-hostapd-enable-AFC-and-package-afcd.patch)). Upstream
-   hostapd does not pass the granted power to the driver, so MediaTek's patches do
-   ([`0002`](patches/0002-hostapd-pass-AFC-limits-to-the-driver.patch)).
-2. **[`w1700k-afc`](w1700k-afc)** supplies what is specific to the W1700K: its
-   certificate, serial number, FCC ID and GPS location. hostap's own `afcd`,
-   unmodified, talks to the server.
-3. **mt76**, the Wi-Fi driver, needs MediaTek's patches to apply the power limits
-   ([`0003`](patches/0003-mt76-apply-AFC-power-limits.patch)). They are adapted to
-   `ubi2`. On [`openwrt/mt76`](https://github.com/openwrt/mt76), two of the three
-   apply as they are and the one with the limits needs adapting.
+You need to be running `ubi2` already. Copy the image from the
+[latest release](https://github.com/smazurov/w1700k-afcd/releases/latest) to `/tmp`
+on the router and flash it:
 
-Each patch that was changed to fit `ubi2` names its source and the changes.
+```sh
+sysupgrade /tmp/openwrt-airoha-an7581-gemtek_w1700k-ubi-squashfs-sysupgrade.itb
+```
 
-## Install on `ubi2`
+It keeps your settings, and the router is down for a few minutes.
 
-1. Copy the image from the
-   [latest release](https://github.com/smazurov/w1700k-afcd/releases/latest) to
-   `/tmp` on the router and flash it. Settings are kept. The router is offline for
-   a few minutes.
+AFC is off by default because it sends your router's serial number, certificate and
+location to Axon at least once a day. To turn it on, set the 6 GHz radio's country to
+`US` and run:
 
-   ```sh
-   sysupgrade /tmp/openwrt-airoha-an7581-gemtek_w1700k-ubi-squashfs-sysupgrade.itb
-   ```
+```sh
+uci set w1700k-afc.main.enabled=1
+uci commit w1700k-afc
+/etc/init.d/w1700k-afc restart
+logread -e AFC -e w1700k-afc
+```
 
-2. Set the country of the 6 GHz radio to `US`, then turn AFC on. **From then on,
-   hostapd sends the router's serial number, certificate and location to Axon**, at
-   least once a day.
+The first GPS fix can take several minutes. If Axon doesn't grant the channel you
+picked, hostapd moves to another one.
 
-   ```sh
-   uci set w1700k-afc.main.enabled=1
-   uci commit w1700k-afc
-   /etc/init.d/w1700k-afc restart
-   logread -e AFC -e w1700k-afc
-   ```
+If there's no grant at all, 6 GHz stays on at `ubi2`'s normal power, which can be
+higher than what Axon would allow. hostapd tries again every 3 minutes.
 
-The first GPS fix can take several minutes. If the channel is not granted, hostapd
-picks another one.
-
-**Without a grant, 6 GHz stays on at `ubi2`'s normal power**, which can be higher
-than a grant allows. hostapd asks again every 3 minutes.
-
-To see the limits in use, in half dBm per channel:
+You can see the limits the driver is using, per channel and in half dBm, with:
 
 ```sh
 cat /sys/kernel/debug/ieee80211/phy0/mt76/afc_table
 ```
 
-The release also has `afcd` and `w1700k-afc` as packages. They are for a later
-`ubi2` that already includes the hostapd and driver patches. On `ubi2` without
-those patches, use the image.
-
 ## Go back to plain `ubi2`
 
-Turn AFC off before you flash. Plain `ubi2`'s hostapd rejects the AFC settings, and
-6 GHz would stay off.
+Turn AFC off before you flash. The hostapd in plain `ubi2` rejects the AFC settings,
+and 6 GHz won't start.
 
 ```sh
 uci set w1700k-afc.main.enabled=0
@@ -73,12 +53,35 @@ uci commit w1700k-afc
 /etc/init.d/w1700k-afc restart
 ```
 
+## How it works
+
+hostapd already supports AFC, but OpenWrt builds it without `CONFIG_AFC`.
+[Patch 0001](patches/0001-hostapd-enable-AFC-and-package-afcd.patch) turns that on and
+packages `afcd`, the hostapd project's own daemon that talks to the AFC server.
+
+That gets a grant and picks an allowed channel, but upstream hostapd never tells the
+driver how much power was granted. MediaTek has patches for that.
+[Patch 0002](patches/0002-hostapd-pass-AFC-limits-to-the-driver.patch) has the hostapd
+side, and [patch 0003](patches/0003-mt76-apply-AFC-power-limits.patch) makes the mt76
+driver apply the limits. Where I had to change something to fit `ubi2`, the patch says
+what and where it came from. Two of the three mt76 patches also apply to
+[`openwrt/mt76`](https://github.com/openwrt/mt76) unchanged. The one with the limits
+doesn't yet.
+
+[`w1700k-afc`](w1700k-afc) is the part specific to this router. It unlocks the
+certificate, reads the serial number, FCC ID and GPS position, and passes them to
+hostapd and `afcd`.
+
+The release also includes `afcd` and `w1700k-afc` as separate packages, for when
+`ubi2` has the hostapd and driver patches itself. Until then, use the image.
+
 ## Build
 
-`./build.sh` builds current `ubi2` with the
-[community build's settings](https://github.com/w1700k/builds) and these patches,
-and puts the image and packages in `dist/`. It needs OpenWrt's
-[build requirements](https://openwrt.org/docs/guide-developer/toolchain/install-buildsystem)
-and Go.
+`./build.sh` builds the current `ubi2` with the
+[w1700k/builds](https://github.com/w1700k/builds) settings and these patches, and puts
+the image and packages in `dist/`. You need Go and OpenWrt's
+[build requirements](https://openwrt.org/docs/guide-developer/toolchain/install-buildsystem).
 
-GPL-2.0-only. hostapd and its patches are BSD-3-Clause, and the driver patches ISC.
+## License
+
+GPL-2.0-only. hostapd and its patches are BSD-3-Clause, and the driver patches are ISC.
