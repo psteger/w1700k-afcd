@@ -68,7 +68,8 @@ packages `afcd`, the hostapd project's own daemon that talks to the AFC server.
 That gets a grant and picks an allowed channel, but upstream hostapd never tells the
 driver how much power was granted. MediaTek has patches for that.
 [Patch 0002](patches/0002-hostapd-pass-AFC-limits-to-the-driver.patch) has the hostapd
-side, and [patch 0003](patches/0003-mt76-apply-AFC-power-limits.patch) makes the mt76
+side, plus a fix of mine so an access point still starts when its radio is also a client
+(a repeater). [Patch 0003](patches/0003-mt76-apply-AFC-power-limits.patch) makes the mt76
 driver apply the limits. Where I had to change something to fit `ubi2`, the patch says
 what and where it came from. Two of the three mt76 patches also apply to
 [`openwrt/mt76`](https://github.com/openwrt/mt76) unchanged. The one with the limits

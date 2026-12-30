@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Stepan Mazurov <smazurov@gmail.com>
-Date: Tue, 29 Dec 2026 22:51:14 -0700
+Date: Wed, 30 Dec 2026 13:55:18 -0700
 Subject: [PATCH] hostapd: pass AFC limits to the driver
 
 ---
@@ -9,12 +9,14 @@ Subject: [PATCH] hostapd: pass AFC limits to the driver
  ...k-hostapd-Add-txpower-vendor-command.patch | 279 +++++++
  ...Add-AFC-and-lpi-driver-power-support.patch | 732 ++++++++++++++++++
  ...AFC-power-table-out-of-bounds-access.patch | 102 +++
- 5 files changed, 1372 insertions(+)
+ ...ower-when-a-start_disabled-AP-starts.patch |  36 +
+ 6 files changed, 1408 insertions(+)
  create mode 100644 package/network/services/hostapd/patches/081-AFC-Do-not-terminate-process-if-the-server-closes-the-connection.patch
  create mode 100644 package/network/services/hostapd/patches/mtk-0018-mtk-hostapd-Add-mtk_vendor.h.patch
  create mode 100644 package/network/services/hostapd/patches/mtk-0097-mtk-hostapd-Add-txpower-vendor-command.patch
  create mode 100644 package/network/services/hostapd/patches/mtk-0100-mtk-hostapd-Add-AFC-and-lpi-driver-power-support.patch
  create mode 100644 package/network/services/hostapd/patches/mtk-0261-hostapd-AFC-Fix-AFC-power-table-out-of-bounds-access.patch
+ create mode 100644 package/network/services/hostapd/patches/w1700k-0001-hostapd-set-TX-power-when-a-start_disabled-AP-starts.patch
 
 diff --git a/package/network/services/hostapd/patches/081-AFC-Do-not-terminate-process-if-the-server-closes-the-connection.patch b/package/network/services/hostapd/patches/081-AFC-Do-not-terminate-process-if-the-server-closes-the-connection.patch
 new file mode 100644
@@ -1418,3 +1420,45 @@ index 000000000..b5121c412
 + 
 + 	for (i = 0; i < iface->afc.num_chan_info; i++) {
 + 		struct afc_chan_info_elem *chan_info = &iface->afc.chan_info_list[i];
+diff --git a/package/network/services/hostapd/patches/w1700k-0001-hostapd-set-TX-power-when-a-start_disabled-AP-starts.patch b/package/network/services/hostapd/patches/w1700k-0001-hostapd-set-TX-power-when-a-start_disabled-AP-starts.patch
+new file mode 100644
+index 000000000..c7613efc4
+--- /dev/null
++++ b/package/network/services/hostapd/patches/w1700k-0001-hostapd-set-TX-power-when-a-start_disabled-AP-starts.patch
+@@ -0,0 +1,36 @@
++From: Stepan Mazurov <smazurov@gmail.com>
++Date: Wed, 30 Dec 2026 14:00:00 -0700
++Subject: [PATCH] hostapd: set TX power when a start_disabled AP starts
++
++An AP that shares its radio with a client interface is set up with
++start_disabled=1 and gets a channel only when the client has connected.
++Until then the driver has no channel context for it and rejects the TX
++power command, which made hostapd tear the interface down.
++
++Skip the command while the beacon is held and send it once the AP
++starts.
++
++Signed-off-by: Stepan Mazurov <smazurov@gmail.com>
++---
++--- a/src/ap/hostapd.c
+++++ b/src/ap/hostapd.c
++@@ -5094,7 +5094,8 @@ dfs_offload:
++ 	}
++ #endif /* CONFIG_MESH */
++ 
++-	if (hostapd_drv_txpower_ctrl(hapd) < 0)
+++	if (!ieee802_11_beacon_held(hapd) &&
+++	    hostapd_drv_txpower_ctrl(hapd) < 0)
++ 		goto fail;
++ 
++ 	wpa_printf(MSG_DEBUG, "%s: Setup of interface done.",
++--- a/src/ap/ucode.c
+++++ b/src/ap/ucode.c
++@@ -919,6 +919,7 @@ out:
++ 
++ 		ieee802_11_set_beacon(hapd);
++ 	}
+++	hostapd_drv_txpower_ctrl(iface->bss[0]);
++ 	hostapd_owe_update_trans(iface);
++ 
++ 	return ucv_boolean_new(true);
