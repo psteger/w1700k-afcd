@@ -1,8 +1,11 @@
 # AFC for the Gemtek W1700K
 
-A [`ubi2`](https://github.com/OpenWRT-fanboy/OpenW1700k/tree/ubi2) image that asks
-Axon's AFC server for 6 GHz standard-power limits, with the router's own
-certificate and GPS, and transmits within them.
+[openwrt-fanboy's OpenW1700k](https://github.com/openwrt-fanboy/OpenW1700k/tree/ubi2)
+(the `ubi2` branch) with AFC added. It asks Axon's AFC server for 6 GHz
+standard-power limits, with the router's own certificate and GPS, and transmits
+within them.
+
+This is a separate, unofficial build, not made by openwrt-fanboy or OpenWrt.
 
 ## What it takes
 

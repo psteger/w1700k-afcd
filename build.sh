@@ -2,7 +2,7 @@
 # Builds the image and packages into dist/. Everything reusable is kept in build/.
 set -eu
 
-ubi2=https://github.com/OpenWRT-fanboy/OpenW1700k
+ubi2=https://github.com/openwrt-fanboy/OpenW1700k
 builds=https://github.com/w1700k/builds
 published=https://w1700k.github.io/builds
 
