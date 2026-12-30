@@ -16,7 +16,7 @@ trap 'rm -rf "$work"' EXIT
 dsd=$work/dsd
 
 hex() { hexdump -v -e '1/1 "%02x"'; }
-bytes() { tail -c +$(($2 + 1)) "$1" | head -c "$3"; }
+bytes() { tail -c +$(($2 + 1)) "$1" 2>/dev/null | head -c "$3"; }
 value() { head -c 4096 "$dsd" | tr '\377' '\n' | sed -n "s/^$1=//p" | sed 1q; }
 
 read_factory_data() {

@@ -1,89 +1,62 @@
 #!/bin/sh
-# Builds the packages into dist/. Everything reusable is kept in build/.
+# Builds the image and packages into dist/. Everything reusable is kept in build/.
 set -eu
 
-target=https://downloads.openwrt.org/snapshots/targets/airoha/an7581
 ubi2=https://github.com/OpenWRT-fanboy/OpenW1700k
-hostapd=package/network/services/hostapd
-packages="wpad-openssl afcd w1700k-afc"
+builds=https://github.com/w1700k/builds
+published=https://w1700k.github.io/builds
 
 repo=$(cd "$(dirname "$0")" && pwd)
-sdk=$repo/build/sdk
+tree=$repo/build/ubi2
+settings=$repo/build/builds
 shared=$repo/build/shared
+jobs=${JOBS:-$(nproc)}
 
-fetch_sdk() {
-	entry=$(curl -fsSL "$target/sha256sums" | grep ' \*openwrt-sdk-.*\.tar\.zst$')
-	archive=$repo/build/sdk.tar.zst
-	curl -fL --retry 3 -o "$archive" "$target/${entry#* \*}"
-	echo "${entry%% *}  $archive" | sha256sum -c -
-	rm -rf "$sdk.new"
-	mkdir "$sdk.new"
-	tar --zstd -xf "$archive" -C "$sdk.new" --strip-components=1
-	rm "$archive"
-	mv "$sdk.new" "$sdk"
-}
-
-prepare_feeds() {
-	sed -n \
-		-e 's,https://git.openwrt.org/feed/,https://github.com/openwrt/,' \
-		-e 's,https://git.openwrt.org/openwrt/,https://github.com/openwrt/,' \
-		-e '/^src-git .*base /p' -e '/^src-git packages /p' \
-		feeds.conf.default > feeds.conf
-	echo "src-link w1700k_afc $repo" >> feeds.conf
-	# The SDK would otherwise compile every kernel module it was built with.
-	sed -i 's/^\tdefault m$/\tdefault n/' Config-build.in
-	./scripts/feeds update base packages
-	# Nothing here links curl's GnuTLS variant, and its dependencies take most of a clean build.
-	sed -i '/BuildPackage,libcurl-gnutls/d' feeds/packages/net/curl/Makefile
-	./scripts/feeds update -i packages
-
-	git clone -q --depth 1 --filter=blob:none --sparse -b ubi2 "$ubi2" ubi2
-	git -C ubi2 sparse-checkout set "$hostapd"
-}
-
-patch_hostapd() {
-	applied=$(cat "$repo"/hostapd/*.patch | sha256sum)
-	[ "$applied" != "$(cat ubi2/.applied 2>/dev/null)" ] || return 0
-	git -C ubi2 checkout -q -- .
-	git -C ubi2 clean -fdq "$hostapd"
-	for patch in "$repo"/hostapd/*.patch; do
-		git -C ubi2 apply "$patch"
-	done
-	rm -rf feeds/base/network/services/hostapd
-	cp -a "ubi2/$hostapd" feeds/base/network/services/hostapd
-	./scripts/feeds update -i base
-	echo "$applied" > ubi2/.applied
+checkout() {
+	[ -d "$3/.git" ] || git clone -q --depth 1 -b "$2" "$1" "$3"
+	git -C "$3" fetch -q --depth 1 origin "$2"
+	git -C "$3" reset -q --hard FETCH_HEAD
+	git -C "$3" clean -fdq
 }
 
 mkdir -p "$shared/dl" "$shared/ccache" "$repo/dist"
-[ -d "$sdk" ] || fetch_sdk
-cd "$sdk"
-[ -e ubi2/.git ] || prepare_feeds
-patch_hostapd
-./scripts/feeds update w1700k_afc
-# shellcheck disable=SC2086
-./scripts/feeds install $packages
+checkout "$builds" main "$settings"
+checkout "$ubi2" ubi2 "$tree"
+cd "$tree"
 
-# The Wi-Fi driver is only selected because it turns on hostapd's Wi-Fi 6 and 7 support.
-cat > .config <<EOF
-# CONFIG_ALL_NONSHARED is not set
-# CONFIG_ALL_KMODS is not set
-# CONFIG_ALL is not set
-CONFIG_DEVEL=y
-CONFIG_AUTOREMOVE=y
-CONFIG_CCACHE=y
+for patch in "$repo"/patches/*.patch; do
+	git apply --whitespace=nowarn "$patch"
+done
+cp -R "$repo/w1700k-afc" package/
+
+for feed in feeds/*/.git; do
+	[ -e "$feed" ] || continue
+	git -C "${feed%/.git}" reset -q --hard
+	git -C "${feed%/.git}" clean -fdq
+done
+./scripts/feeds update -a
+./scripts/feeds install -a
+
+rm -rf files
+cp -R "$settings/user/default/files" files
+curl -fsSL --create-dirs -o files/etc/apk/repositories.d/distfeeds.list "$published/distfeeds.list"
+curl -fsSL -o files/etc/vermagic.txt "$published/vermagic.txt"
+bash "$settings/user/default/custom.sh"
+
+cp "$settings/user/ubi2/config.diff" .config
+cat >> .config <<CONFIG
+CONFIG_PACKAGE_afcd=y
+CONFIG_PACKAGE_w1700k-afc=y
 CONFIG_CCACHE_DIR="$shared/ccache"
 CONFIG_DOWNLOAD_FOLDER="$shared/dl"
-CONFIG_PACKAGE_kmod-mt7996e=m
-EOF
-for package in $packages; do
-	echo "CONFIG_PACKAGE_$package=m" >> .config
-done
+CONFIG
 make defconfig
-make package/hostapd/compile package/w1700k-afc/compile -j"$(nproc)" "$@"
-
-rm -f "$repo"/dist/*.apk
-for package in $packages; do
-	find bin -name "$package-[0-9]*.apk" -exec cp {} "$repo/dist/" \;
+for package in wpad-openssl afcd w1700k-afc; do
+	grep -qx "CONFIG_PACKAGE_$package=y" .config || { echo "$package is not in the image" >&2; exit 1; }
 done
-ls -l "$repo/dist"
+
+make -j"$jobs" download
+make -j"$jobs" "$@"
+rm -f "$repo"/dist/*
+cp bin/targets/airoha/an7581/*gemtek_w1700k-ubi-squashfs-sysupgrade.itb \
+	bin/packages/*/*/afcd-[0-9]*.apk bin/packages/*/*/w1700k-afc-[0-9]*.apk "$repo/dist/"
