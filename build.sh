@@ -42,6 +42,8 @@ cp -R "$settings/user/default/files" files
 curl -fsSL --create-dirs -o files/etc/apk/repositories.d/distfeeds.list "$published/distfeeds.list"
 curl -fsSL -o files/etc/vermagic.txt "$published/vermagic.txt"
 bash "$settings/user/default/custom.sh"
+mkdir -p files/etc/config
+sed "s/option enabled '0'/option enabled '1'/" "$repo/w1700k-afc/files/w1700k-afc.config" > files/etc/config/w1700k-afc
 
 cp "$settings/user/ubi2/config.diff" .config
 cat >> .config <<CONFIG

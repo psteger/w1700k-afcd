@@ -19,16 +19,22 @@ sysupgrade /tmp/openwrt-airoha-an7581-gemtek_w1700k-ubi-squashfs-sysupgrade.itb
 
 It keeps your settings, and the router is down for a few minutes.
 
-AFC is off by default because it sends your router's serial number, certificate and
-location to Axon at least once a day. To turn it on, set the 6 GHz radio's country to
-`US` and run:
+AFC is on in this image. It sends your router's serial number, certificate and
+location to Axon at least once a day.
+
+It only does anything when the 6 GHz radio's country is `US`, and `ubi2` doesn't set
+a country for you:
 
 ```sh
-uci set w1700k-afc.main.enabled=1
-uci commit w1700k-afc
+uci set wireless.radio2.country=US
+uci commit wireless
+wifi reload
 /etc/init.d/w1700k-afc restart
 logread -e AFC -e w1700k-afc
 ```
+
+With any other country, Canada included, AFC does nothing and the upstream OpenWrt
+rules apply as usual.
 
 The first GPS fix can take several minutes. If Axon doesn't grant the channel you
 picked, hostapd moves to another one.

@@ -7,6 +7,7 @@ import { cursor } from 'uci';
 
 const RUNTIME = '/var/run/w1700k-afc';
 const RULESET = 'US_47_CFR_PART_15_SUBPART_E';
+const COUNTRY = 'US';
 const INDOOR_STANDARD_POWER = '4';
 const GPS_TIMEOUT = 300;
 const GPS_SAMPLES = 10;
@@ -260,13 +261,33 @@ function apply(wireless) {
 	system('wifi reload');
 }
 
+function clear_radios(wireless, radios) {
+	let changed = false;
+
+	for (let radio in radios) {
+		if (!length(saved_options(radio)))
+			continue;
+		save_radio(wireless, radio, null);
+		changed = true;
+	}
+
+	if (changed)
+		apply(wireless);
+}
+
 function update() {
+	const current = cursor();
+	const radios = six_ghz_radios(current);
+	clear_radios(current, filter(radios, (radio) => radio.country != COUNTRY));
+	if (!length(filter(radios, (radio) => radio.country == COUNTRY)))
+		die(`6 GHz country is not ${COUNTRY}: AFC is idle and the normal OpenWrt rules apply`);
+
 	const identity = read_identity();
 	const now = read_location();
 	const wireless = cursor();
 	let changed = false;
 
-	for (let radio in six_ghz_radios(wireless)) {
+	for (let radio in filter(six_ghz_radios(wireless), (radio) => radio.country == COUNTRY)) {
 		const saved = saved_options(radio);
 		const old = saved_location(saved);
 		const options = hostapd_options(identity, still_there(old, now) ? old : now);
@@ -283,17 +304,7 @@ function update() {
 
 function clear() {
 	const wireless = cursor();
-	let changed = false;
-
-	for (let radio in six_ghz_radios(wireless)) {
-		if (!length(saved_options(radio)))
-			continue;
-		save_radio(wireless, radio, null);
-		changed = true;
-	}
-
-	if (changed)
-		apply(wireless);
+	clear_radios(wireless, six_ghz_radios(wireless));
 }
 
 function run() {
