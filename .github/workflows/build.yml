@@ -1,0 +1,73 @@
+name: Build
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    name: Package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      # The snapshot SDK is rebuilt daily. Following it weekly keeps the cache useful.
+      - name: Choose the cache period
+        id: period
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: SDK and compiled dependencies
+        id: sdk
+        uses: actions/cache@v6
+        with:
+          path: build/sdk
+          key: sdk-${{ steps.period.outputs.week }}-${{ hashFiles('build.sh', 'hostapd/**') }}
+          restore-keys: sdk-${{ steps.period.outputs.week }}-
+
+      - name: Source downloads and compiler cache
+        uses: actions/cache@v6
+        with:
+          path: build/shared
+          key: shared-${{ steps.period.outputs.week }}-${{ hashFiles('build.sh', 'hostapd/**') }}
+          restore-keys: shared-
+
+      - name: Install SDK prerequisites
+        if: steps.sdk.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential gawk gettext libncurses-dev python3-setuptools rsync unzip zstd
+
+      - name: Build
+        run: ./build.sh V=s
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: dist/*.apk
+          if-no-files-found: error
+
+  release:
+    name: Release
+    if: github.ref_type == 'tag'
+    needs: apk
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" ./*.apk --repo "$GITHUB_REPOSITORY" --generate-notes

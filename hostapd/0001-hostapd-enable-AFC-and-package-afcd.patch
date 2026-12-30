@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Stepan Mazurov <smazurov@gmail.com>
+Date: Tue, 29 Dec 2026 19:23:13 -0700
+Subject: [PATCH] hostapd: enable AFC and package afcd
+
+---
+ package/network/services/hostapd/Makefile     | 34 ++++++++++++++-
+ .../hostapd/files/hostapd-full.config         |  3 ++
+ .../mtk-0256-hostapd-rename-json_type.patch   | 43 +++++++++++++++++++
+ 3 files changed, 78 insertions(+), 2 deletions(-)
+ create mode 100644 package/network/services/hostapd/patches/mtk-0256-hostapd-rename-json_type.patch
+
+diff --git a/package/network/services/hostapd/Makefile b/package/network/services/hostapd/Makefile
+index 708271d..f4e3bf8 100644
+--- a/package/network/services/hostapd/Makefile
++++ b/package/network/services/hostapd/Makefile
+@@ -44,13 +44,14 @@ HOSTAPD_PROVIDERS:=
+ LOCAL_TYPE=$(strip \
+ 		$(if $(findstring wpad,$(BUILD_VARIANT)),wpad, \
+ 		$(if $(findstring supplicant,$(BUILD_VARIANT)),supplicant, \
++		$(if $(filter afcd,$(BUILD_VARIANT)),, \
+ 		hostapd \
+-		)))
++		))))
+ 
+ # hostapd-utils and wpa-cli can be packed by several variants, which are
+ # built in parallel. Only pack them in the first selected variant that
+ # builds them, so the variants do not write the same files.
+-HOSTAPD_UTILS_VARIANT=$(firstword $(filter-out supplicant-%,$(ALL_VARIANTS)))
++HOSTAPD_UTILS_VARIANT=$(firstword $(filter-out supplicant-% afcd,$(ALL_VARIANTS)))
+ WPA_CLI_VARIANT=$(firstword $(filter wpad-% supplicant-%,$(ALL_VARIANTS)))
+ 
+ LOCAL_AND_LIB_VARIANT=$(patsubst hostapd-%,%,\
+@@ -543,6 +544,22 @@ define Package/wpa-cli
+   VARIANT:=*
+ endef
+ 
++define Package/afcd
++  SECTION:=net
++  CATEGORY:=Network
++  SUBMENU:=WirelessAPD
++  TITLE:=AFC daemon for hostapd
++  URL:=https://w1.fi/hostapd/
++  DEPENDS:=+libcurl +ca-bundle
++  USERID:=network=101:network=101
++  VARIANT:=afcd
++endef
++
++define Package/afcd/description
++ This package contains a daemon that forwards 6 GHz standard power (AFC)
++ requests from hostapd to an AFC server.
++endef
++
+ define Package/eapol-test/Default
+   TITLE:=802.1x auth test utility
+   SECTION:=net
+@@ -695,6 +712,13 @@ define Build/Compile/supplicant-full-mbedtls
+ 	)
+ endef
+ 
++define Build/Compile/afcd
++	+$(call Build/RunMake,afc, \
++		LIBS="$(TARGET_LDFLAGS_C) -lcurl" \
++		afcd \
++	)
++endef
++
+ define Build/Compile
+ 	$(Build/Compile/$(LOCAL_TYPE))
+ 	$(Build/Compile/$(BUILD_VARIANT))
+@@ -812,6 +836,11 @@ Package/wpa-supplicant-mesh-openssl/install = $(Package/wpa-supplicant/install)
+ Package/wpa-supplicant-mesh-wolfssl/install = $(Package/wpa-supplicant/install)
+ Package/wpa-supplicant-mesh-mbedtls/install = $(Package/wpa-supplicant/install)
+ 
++define Package/afcd/install
++	$(INSTALL_DIR) $(1)/usr/sbin
++	$(INSTALL_BIN) $(PKG_BUILD_DIR)/afc/afcd $(1)/usr/sbin/
++endef
++
+ ifeq ($(BUILD_VARIANT),$(WPA_CLI_VARIANT))
+   define Package/wpa-cli/install
+ 	$(INSTALL_DIR) $(1)/usr/sbin
+@@ -882,6 +911,7 @@ $(eval $(call BuildPackage,wpa-supplicant-openssl))
+ $(eval $(call BuildPackage,wpa-supplicant-wolfssl))
+ $(eval $(call BuildPackage,wpa-supplicant-mbedtls))
+ $(eval $(call BuildPackage,wpa-cli))
++$(eval $(call BuildPackage,afcd))
+ $(eval $(call BuildPackage,hostapd-utils))
+ $(eval $(call BuildPackage,eapol-test))
+ $(eval $(call BuildPackage,eapol-test-openssl))
+diff --git a/package/network/services/hostapd/files/hostapd-full.config b/package/network/services/hostapd/files/hostapd-full.config
+index 100cd92..397f862 100644
+--- a/package/network/services/hostapd/files/hostapd-full.config
++++ b/package/network/services/hostapd/files/hostapd-full.config
+@@ -407,3 +407,6 @@ CONFIG_CTRL_IFACE_MIB=y
+ # QoS Management DSCP Policy: the Wi-Fi Alliance Capabilities element, the
+ # DSCP Policy Query, Request and Response frames, enable_dscp_policy_capa
+ CONFIG_ROBUST_AV=y
++
++# Automated Frequency Coordination for 6 GHz standard power
++CONFIG_AFC=y
+diff --git a/package/network/services/hostapd/patches/mtk-0256-hostapd-rename-json_type.patch b/package/network/services/hostapd/patches/mtk-0256-hostapd-rename-json_type.patch
+new file mode 100644
+index 0000000..12e2e1f
+--- /dev/null
++++ b/package/network/services/hostapd/patches/mtk-0256-hostapd-rename-json_type.patch
+@@ -0,0 +1,43 @@
++From f27e49977c111857926f635861ca7295fe24c642 Mon Sep 17 00:00:00 2001
++From: Allen Ye <allen.ye@mediatek.com>
++Date: Mon, 3 Nov 2025 16:21:24 +0800
++Subject: [PATCH 256/260] mtk: hostapd: rename json_type
++
++FIx redeclaration of json_type on OpenWrt, which is used by json-c and
++hostapd self. As for the json-c is included by ucode.
++
++Signed-off-by: Allen Ye <allen.ye@mediatek.com>
++---
++ src/utils/json.c | 2 +-
++ src/utils/json.h | 2 +-
++ 2 files changed, 2 insertions(+), 2 deletions(-)
++
++diff --git a/src/utils/json.c b/src/utils/json.c
++index 5523f284d..d8df5e695 100644
++--- a/src/utils/json.c
+++++ b/src/utils/json.c
++@@ -551,7 +551,7 @@ struct wpabuf * json_get_member_base64(struct json_token *json,
++ }
++ 
++ 
++-static const char * json_type_str(enum json_type type)
+++static const char * json_type_str(enum hostapd_json_type type)
++ {
++ 	switch (type) {
++ 	case JSON_VALUE:
++diff --git a/src/utils/json.h b/src/utils/json.h
++index 8448bb0c5..a5f8b3517 100644
++--- a/src/utils/json.h
+++++ b/src/utils/json.h
++@@ -10,7 +10,7 @@
++ #define JSON_H
++ 
++ struct json_token {
++-	enum json_type {
+++	enum hostapd_json_type {
++ 		JSON_VALUE,
++ 		JSON_OBJECT,
++ 		JSON_ARRAY,
++-- 
++2.45.2
++

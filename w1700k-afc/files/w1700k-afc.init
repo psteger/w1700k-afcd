@@ -1,0 +1,46 @@
+#!/bin/sh /etc/rc.common
+
+# hostapd asks for a grant as soon as it starts, so afcd has to be there first.
+START=18
+USE_PROCD=1
+RUNTIME=/var/run/w1700k-afc
+
+start_service() {
+	local enabled url
+
+	config_load w1700k-afc
+	config_get_bool enabled main enabled 0
+	config_get url main url
+	[ "$enabled" -eq 1 ] || {
+		/usr/sbin/w1700k-afc clear
+		return
+	}
+	[ -n "$url" ] || return 1
+	/usr/sbin/w1700k-identity "$RUNTIME" || return 1
+	chown -R network:network "$RUNTIME"
+
+	procd_open_instance afcd
+	procd_set_param command /usr/sbin/afcd -M \
+		-c "$RUNTIME/cert.pem" -k "$RUNTIME/key.pem" \
+		-A /etc/ssl/certs/ca-certificates.crt -u "$url" -D "$RUNTIME"
+	procd_set_param user network
+	procd_set_param group network
+	procd_set_param no_new_privs 1
+	procd_set_param stderr 1
+	procd_set_param respawn
+	procd_close_instance
+
+	procd_open_instance location
+	procd_set_param command /usr/sbin/w1700k-afc run
+	procd_set_param stderr 1
+	procd_set_param respawn
+	procd_close_instance
+}
+
+service_stopped() {
+	rm -f "$RUNTIME/cert.pem" "$RUNTIME/key.pem" "$RUNTIME/identity" "$RUNTIME/afcd.sock"
+}
+
+service_triggers() {
+	procd_add_reload_trigger w1700k-afc
+}

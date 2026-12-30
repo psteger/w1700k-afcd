@@ -1,0 +1,326 @@
+#!/usr/bin/ucode
+'use strict';
+
+import * as fs from 'fs';
+import * as math from 'math';
+import { cursor } from 'uci';
+
+const RUNTIME = '/var/run/w1700k-afc';
+const RULESET = 'US_47_CFR_PART_15_SUBPART_E';
+const INDOOR_STANDARD_POWER = '4';
+const GPS_TIMEOUT = 300;
+const GPS_SAMPLES = 10;
+const CHECK_INTERVAL = 86400;
+const RETRY_INTERVAL = 600;
+const ELLIPSE_95_PERCENT = 2.448;
+const VERTICAL_95_PERCENT = 1.96;
+const METERS_PER_DEGREE = 111320;
+
+const settings = cursor().get_all('w1700k-afc', 'main') ?? {};
+
+function log(message) {
+	warn(`w1700k-afc: ${message}\n`);
+}
+
+function ceiling(value) {
+	const whole = int(value);
+	return whole < value ? whole + 1 : whole;
+}
+
+// A leading zero makes ucode read a number as octal.
+function decimal(text) {
+	return length(text) ? +replace(text, /^(-?)0+([0-9])/, '$1$2') : null;
+}
+
+function little_endian(value) {
+	return chr(value & 255, (value >> 8) & 255, (value >> 16) & 255, (value >> 24) & 255);
+}
+
+function checksum(body) {
+	let sum = 0;
+	for (let i = 0; i < length(body); i++)
+		sum ^= ord(body, i);
+	return sprintf('%02X', sum);
+}
+
+function sentence(line) {
+	const parts = match(trim(line), /^\$([^*]*)\*([0-9A-F][0-9A-F])$/);
+	return parts && checksum(parts[1]) == parts[2] ? split(parts[1], ',') : null;
+}
+
+function open_gps(path, speed) {
+	const port = fs.open(path, 'r+');
+	if (!port)
+		die(`cannot open ${path}: ${fs.error()}`);
+
+	const BOTHER_CS8_CREAD_CLOCAL = 0x100018b0;
+	let control = '';
+	for (let i = 0; i < 19; i++)
+		control += chr(i == 6 ? 1 : 0);
+	const termios2 = little_endian(0) + little_endian(0) + little_endian(BOTHER_CS8_CREAD_CLOCAL) +
+		little_endian(0) + chr(0) + control + little_endian(speed) + little_endian(speed);
+	if (port.ioctl(fs.IOC_DIR_WRITE, 0x54, 0x2b, termios2) == null)
+		die(`cannot set the speed of ${path}: ${port.error()}`);
+	return port;
+}
+
+function degrees(value, hemisphere) {
+	const number = decimal(value);
+	const whole = int(number / 100);
+	const result = whole + (number - whole * 100) / 60;
+	return hemisphere == 'S' || hemisphere == 'W' ? -result : result;
+}
+
+function read_location() {
+	const path = settings.gps_port ?? '/dev/ttyS2';
+	if (!match(path, /^\/dev\/[A-Za-z0-9]+$/))
+		die(`unexpected GPS port ${path}`);
+	const port = open_gps(path, int(settings.gps_speed ?? 921600));
+	const reader = fs.popen(`(sleep ${GPS_TIMEOUT}; kill $$) >/dev/null 2>&1 & echo $$ $!; exec cat ${path}`, 'r');
+	const pids = trim(reader.read('line'));
+
+	const GPS_ONLY = '1,0,0,0,0,0';
+	let original, mode, position, samples = [], line;
+	const send = function(body) {
+		port.write(`$${body}*${checksum(body)}\r\n`);
+		port.flush();
+	};
+
+	while (length(samples) < GPS_SAMPLES && length(line = reader.read('line'))) {
+		const fields = sentence(line);
+		if (!fields)
+			continue;
+
+		if (fields[0] == 'PAIR067') {
+			mode = join(',', slice(fields, 1));
+			original ??= mode;
+			continue;
+		}
+
+		if (match(fields[0], /^G.GGA$/)) {
+			// The receiver only listens just after it starts a burst of sentences.
+			if (mode == null) {
+				send('PAIR067');
+				continue;
+			}
+			if (mode != GPS_ONLY) {
+				send(`PAIR066,${GPS_ONLY}`);
+				mode = null;
+				samples = [];
+				continue;
+			}
+			const fixed = fields[6] == '1' || fields[6] == '2';
+			position = fixed && length(fields[2]) && length(fields[4]) && length(fields[9]) ? fields : null;
+			if (!position)
+				samples = [];
+			continue;
+		}
+
+		if (match(fields[0], /^G.GST$/) && position && fields[1] == position[1]) {
+			const sample = {
+				latitude: degrees(position[2], position[3]),
+				longitude: degrees(position[4], position[5]),
+				height: decimal(position[9]),
+				major: decimal(fields[3]),
+				minor: decimal(fields[4]),
+				orientation: decimal(fields[5]),
+				vertical: decimal(fields[8]),
+			};
+			if (sample.major > 0 && sample.minor > 0 && sample.vertical > 0 && sample.orientation != null)
+				push(samples, sample);
+			else
+				samples = [];
+		}
+	}
+
+	if (original && original != GPS_ONLY && mode == GPS_ONLY) {
+		while (length(line = reader.read('line'))) {
+			if (match(line, /^\$G.GGA/)) {
+				send(`PAIR066,${original}`);
+				sleep(200);
+				break;
+			}
+		}
+	}
+	system(`kill ${pids} 2>/dev/null`);
+	reader.close();
+	port.close();
+
+	if (length(samples) < GPS_SAMPLES)
+		die('no GPS fix with an error estimate');
+
+	const last = samples[-1];
+	const largest = (name) => max(...map(samples, (sample) => sample[name]));
+	return {
+		latitude: last.latitude,
+		longitude: last.longitude,
+		// A circle stays safe when the reported orientation turns between samples.
+		radius: ceiling(largest('major') * ELLIPSE_95_PERCENT),
+		height: last.height,
+		height_uncertainty: ceiling(largest('vertical') * VERTICAL_95_PERCENT),
+	};
+}
+
+function read_identity() {
+	const identity = {};
+	for (let line in split(fs.readfile(`${RUNTIME}/identity`) ?? '', '\n')) {
+		const pair = match(line, /^([A-Z_]+)=(.+)$/);
+		if (pair)
+			identity[pair[1]] = pair[2];
+	}
+	if (!identity.SERIAL || !identity.FCC_ID)
+		die('no unlocked identity; is the w1700k-afc service enabled and running?');
+	return identity;
+}
+
+function hostapd_options(identity, location) {
+	return {
+		afcd_sock: `${RUNTIME}/afcd.sock`,
+		afc_request_version: '1.4',
+		afc_serial_number: identity.SERIAL,
+		afc_cert_ids: `${RULESET}:${identity.FCC_ID}`,
+		afc_location_type: '0',
+		afc_linear_polygon: sprintf('%.6f:%.6f', location.longitude, location.latitude),
+		afc_major_axis: `${location.radius}`,
+		afc_minor_axis: `${location.radius}`,
+		afc_orientation: '0',
+		afc_height: sprintf('%.1f', location.height),
+		afc_height_type: 'AMSL',
+		afc_vertical_tolerance: `${location.height_uncertainty}`,
+		afc_freq_range: '5925-6425,6525-6875',
+		afc_op_class: '131,132,133,134,137',
+	};
+}
+
+function is_afc_option(line) {
+	return !!match(line, /^(afcd_sock|afc_[a-z_]+)=/);
+}
+
+function saved_options(radio) {
+	const saved = {};
+	for (let line in radio.hostapd_options ?? [])
+		if (is_afc_option(line)) {
+			const pair = split(line, '=', 2);
+			saved[pair[0]] = pair[1];
+		}
+	return saved;
+}
+
+function saved_location(saved) {
+	const center = split(saved.afc_linear_polygon ?? '', ':');
+	if (length(center) != 2 || !saved.afc_major_axis || !saved.afc_height || !saved.afc_vertical_tolerance)
+		return null;
+	return {
+		longitude: +center[0],
+		latitude: +center[1],
+		radius: +saved.afc_major_axis,
+		height: +saved.afc_height,
+		height_uncertainty: +saved.afc_vertical_tolerance,
+	};
+}
+
+function distance(a, b) {
+	const north = (a.latitude - b.latitude) * METERS_PER_DEGREE;
+	const east = (a.longitude - b.longitude) * METERS_PER_DEGREE * math.cos(a.latitude * 3.14159265 / 180);
+	return math.sqrt(north * north + east * east);
+}
+
+function still_there(saved, now) {
+	return saved && distance(saved, now) <= saved.radius &&
+		math.abs(saved.height - now.height) <= saved.height_uncertainty;
+}
+
+function six_ghz_radios(wireless) {
+	const radios = [];
+	wireless.foreach('wireless', 'wifi-device', (radio) => {
+		if (radio.band == '6g')
+			push(radios, radio);
+	});
+	return radios;
+}
+
+function save_radio(wireless, radio, options) {
+	const lines = filter(radio.hostapd_options ?? [], (line) => !is_afc_option(line));
+	for (let name, value in options)
+		push(lines, `${name}=${value}`);
+
+	if (length(lines))
+		wireless.set('wireless', radio['.name'], 'hostapd_options', lines);
+	else
+		wireless.delete('wireless', radio['.name'], 'hostapd_options');
+
+	if (options)
+		wireless.set('wireless', radio['.name'], 'he_6ghz_reg_pwr_type', INDOOR_STANDARD_POWER);
+	else
+		wireless.delete('wireless', radio['.name'], 'he_6ghz_reg_pwr_type');
+}
+
+function apply(wireless) {
+	wireless.commit('wireless');
+	system('wifi reload');
+}
+
+function update() {
+	const identity = read_identity();
+	const now = read_location();
+	const wireless = cursor();
+	let changed = false;
+
+	for (let radio in six_ghz_radios(wireless)) {
+		const saved = saved_options(radio);
+		const old = saved_location(saved);
+		const options = hostapd_options(identity, still_there(old, now) ? old : now);
+		if (radio.he_6ghz_reg_pwr_type == INDOOR_STANDARD_POWER && sprintf('%J', saved) == sprintf('%J', options))
+			continue;
+		save_radio(wireless, radio, options);
+		changed = true;
+	}
+
+	if (changed)
+		apply(wireless);
+	return changed;
+}
+
+function clear() {
+	const wireless = cursor();
+	let changed = false;
+
+	for (let radio in six_ghz_radios(wireless)) {
+		if (!length(saved_options(radio)))
+			continue;
+		save_radio(wireless, radio, null);
+		changed = true;
+	}
+
+	if (changed)
+		apply(wireless);
+}
+
+function run() {
+	while (true) {
+		let wait = CHECK_INTERVAL;
+		try {
+			log(update() ? 'gave hostapd a new location' : 'the location has not changed');
+		}
+		catch (error) {
+			log(error.message);
+			wait = RETRY_INTERVAL;
+		}
+		sleep(wait * 1000);
+	}
+}
+
+switch (ARGV[0]) {
+case 'run':
+	run();
+	break;
+case 'clear':
+	clear();
+	break;
+case 'location':
+	printf('%.J\n', read_location());
+	break;
+default:
+	warn('usage: w1700k-afc location|clear|run\n');
+	exit(1);
+}

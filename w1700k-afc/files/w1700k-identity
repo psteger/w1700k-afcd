@@ -1,0 +1,140 @@
+#!/bin/sh
+set -eu
+umask 077
+
+fail() {
+	echo "w1700k-identity: $1" >&2
+	exit 1
+}
+
+[ $# -ge 1 ] || fail "usage: w1700k-identity <output directory> [factory data file] [hardware version]"
+out=$1
+source=${2:-}
+version=${3:-}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+dsd=$work/dsd
+
+hex() { hexdump -v -e '1/1 "%02x"'; }
+bytes() { tail -c +$(($2 + 1)) "$1" | head -c "$3"; }
+value() { head -c 4096 "$dsd" | tr '\377' '\n' | sed -n "s/^$1=//p" | sed 1q; }
+
+read_factory_data() {
+	if [ -n "$source" ]; then
+		head -c 131072 "$source" > "$dsd"
+		return
+	fi
+	vendor=$(sed -n 's/^\(mtd[0-9]*\):.*"vendor"$/\1/p' /proc/mtd)
+	[ -n "$vendor" ] || fail "no vendor partition"
+	dd if="/dev/$vendor" of="$dsd" bs=131072 skip=32 count=1 2>/dev/null
+}
+
+pin() {
+	number=$(($base + $1))
+	[ -e "/sys/class/gpio/gpio$number" ] && fail "GPIO $1 is already in use"
+	echo "$number" > /sys/class/gpio/export
+	state=$(cat "/sys/class/gpio/gpio$number/value")
+	echo "$number" > /sys/class/gpio/unexport
+	echo "$state"
+}
+
+hardware_version() {
+	for chip in /sys/class/gpio/gpiochip*; do
+		case $(cat "$chip/label") in
+		*:pinctrl) base=$(cat "$chip/base") ;;
+		esac
+	done
+	[ -n "${base:-}" ] || fail "no pinctrl GPIO chip"
+	bit3=$(pin 30) && bit2=$(pin 18) && bit1=$(pin 45) && bit0=$(pin 44) || fail "cannot read the hardware version"
+	echo "$((bit3 * 2 + bit2)).$((bit1 * 2 + bit0))"
+}
+
+fcc_id() {
+	case $1 in
+	1.0) echo MXF-W1700K ;;
+	2.0 | 2.1) echo MXF-W1700K2 ;;
+	*) fail "no known FCC ID for hardware version $1" ;;
+	esac
+}
+
+parse() { openssl asn1parse -inform DER -in "$1" 2>/dev/null; }
+
+parameters() {
+	parse "$1" | awk -v want="$2" '
+		/:PBES2/ { n++ }
+		n == want && /OCTET STRING/ && count < 2 { sub(/.*\[HEX DUMP\]:/, ""); print; count++ }
+		n == want && /INTEGER/ && !rounds { sub(/.*:/, ""); rounds = $0 }
+		END { print rounds }'
+}
+
+span() {
+	parse "$1" | awk -v want="$2" -v type="$3" -v nth="$4" '
+		/:PBES2/ { n++ }
+		n == want && index($0, type) && ++count == nth {
+			offset = $0; sub(/:.*/, "", offset)
+			header = $0; sub(/.*hl= */, "", header)
+			size = $0; sub(/.* l= */, "", size)
+			print offset + header, size + 0
+			exit
+		}'
+}
+
+decrypt() {
+	set -- "$1" "$2" $3
+	key=$(openssl kdf -binary -keylen 32 -kdfopt digest:SHA256 -kdfopt "hexpass:$password" \
+		-kdfopt "hexsalt:$3" -kdfopt "iter:$((0x$5))" PBKDF2 | hex)
+	openssl enc -d -aes-256-ofb -K "$key" -iv "$4" -in "$1" -out "$2"
+}
+
+unlock_part() {
+	set -- "$1" "$2" "$3" "$4" "$5" $(span "$1" "$2" "$4" "$5")
+	[ $# -eq 7 ] || fail "unexpected bundle layout"
+	bytes "$1" "$6" "$7" > "$3.enc"
+	decrypt "$3.enc" "$3" "$(parameters "$1" "$2")"
+}
+
+first_octets() { parse "$1" | awk '/OCTET STRING/ { sub(/:.*/, ""); print $0 + 0; exit }'; }
+
+read_factory_data
+serial=$(value serial_number)
+wan=$(value wan_mac | tr -d ':')
+lan=$(value lan_mac | tr -d ':')
+[ -n "$serial" ] && [ ${#wan} -eq 12 ] && [ ${#lan} -eq 12 ] || fail "factory data is incomplete"
+[ "$(bytes "$dsd" 4096 2 | hex)" = 3082 ] || fail "no certificate bundle in the factory data"
+
+[ -n "$version" ] || version=$(hardware_version)
+certification=$(fcc_id "$version")
+
+size=$((0x$(bytes "$dsd" 4098 2 | hex) + 4))
+bytes "$dsd" 4096 "$size" > "$work/bundle"
+openssl asn1parse -inform DER -in "$work/bundle" -strparse "$(first_octets "$work/bundle")" \
+	-noout -out "$work/safe"
+
+full=$wan$lan$(printf %s "$serial" | hex)
+unlocked=
+# Stock firmware also tries without the last byte, for some older units.
+for password in "$full" "${full%??}"; do
+	unlock_part "$work/safe" 1 "$work/cert-bag" 'cont [ 0 ]' 1
+	parse "$work/cert-bag" > /dev/null || continue
+	unlocked=1
+	break
+done
+[ -n "$unlocked" ] || fail "cannot unlock the certificate bundle"
+unlock_part "$work/safe" 2 "$work/key-bag" 'cont [ 0 ]' 1
+unlock_part "$work/key-bag" 1 "$work/key" 'OCTET STRING' 3
+
+openssl asn1parse -inform DER -in "$work/cert-bag" -strparse "$(first_octets "$work/cert-bag")" \
+	-noout -out "$work/cert"
+openssl x509 -inform DER -in "$work/cert" -out "$work/cert.pem"
+openssl pkey -inform DER -in "$work/key" -out "$work/key.pem"
+
+[ "$(openssl x509 -in "$work/cert.pem" -noout -pubkey)" = "$(openssl pkey -in "$work/key.pem" -pubout)" ] ||
+	fail "the key does not match the certificate"
+case $(openssl x509 -in "$work/cert.pem" -noout -subject | tr -d ' ') in
+*"CN=$serial") ;;
+*) fail "the certificate is not for $serial" ;;
+esac
+
+printf 'SERIAL=%s\nHARDWARE_VERSION=%s\nFCC_ID=%s\n' "$serial" "$version" "$certification" > "$work/identity"
+mkdir -p "$out"
+mv "$work/cert.pem" "$work/key.pem" "$work/identity" "$out/"
